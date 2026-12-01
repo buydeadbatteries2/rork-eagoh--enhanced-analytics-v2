@@ -24,7 +24,7 @@ import { supabase } from "@/lib/supabase";
 
 const FUNCTIONS_BASE_URL =
   (process.env.EXPO_PUBLIC_RORK_FUNCTIONS_URL ?? "").trim() ||
-  "https://eagoh-mobile-app-backend.rork.app";
+  "https://eagoh-enhanced-analytics-v2-backend.rork.app";
 
 // ── Types ───────────────────────────────────────────────────────────────
 

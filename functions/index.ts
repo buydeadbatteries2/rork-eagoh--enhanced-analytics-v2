@@ -72,7 +72,10 @@ import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 // Worker entry point — EAGOH Analyst Chat (Cloudflare)
 
 type Env = {
-  OPENAI_API_KEY?: string;
+  /** Rork toolkit base URL (AI Gateway proxy host), e.g. https://toolkit.rork.com */
+  EXPO_PUBLIC_TOOLKIT_URL?: string;
+  /** Rork toolkit secret key for the AI Gateway proxy. Server-only — never expose to clients or logs. */
+  EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY?: string;
   SUPABASE_URL?: string;
   SUPABASE_ANON_KEY?: string;
   SUPABASE_SERVICE_ROLE_KEY?: string;
@@ -1625,7 +1628,51 @@ ${blocks.join("\n\n")}`;
 
 /** The model used for the OpenAI Responses API web-search call.
  *  gpt-4o supports the `web_search` tool natively. */
-const SEARCH_MODEL = "gpt-4o" as const;
+const SEARCH_MODEL = "openai/gpt-4o" as const;
+
+/**
+ * Analyst / Arena / vision model — routed through the Rork AI Gateway proxy
+ * (Vercel AI Gateway). Chat Completions bodies stay OpenAI-compatible.
+ */
+const CHAT_MODEL = "openai/gpt-4o-mini" as const;
+
+/**
+ * Forge image generation model — the gateway catalogue's current OpenAI image
+ * model (type: "image"), served via POST /v3/ai/image-model.
+ */
+const IMAGE_GEN_MODEL = "openai/gpt-image-2" as const;
+
+// ── Rork AI Gateway helpers ────────────────────────────────────────────────
+// Every AI call in this Worker goes through Rork's AI Gateway proxy:
+//   base = ${EXPO_PUBLIC_TOOLKIT_URL}/v2/vercel, bearer = toolkit key.
+// Direct api.openai.com calls are no longer used anywhere.
+
+const AI_GATEWAY_DEFAULT_BASE_URL = "https://toolkit.rork.com/v2/vercel";
+
+/** Full URL for an AI Gateway path such as "/v1/chat/completions". */
+function aiGatewayUrl(env: Env, path: string): string {
+  const base = (env.EXPO_PUBLIC_TOOLKIT_URL ?? AI_GATEWAY_DEFAULT_BASE_URL)
+    .trim()
+    .replace(/\/+$/, "");
+  return `${base}/v2/vercel${path}`;
+}
+
+/** Headers for an AI Gateway request (never logs or leaks the key). */
+function aiGatewayHeaders(env: Env, extra: Record<string, string> = {}): Record<string, string> {
+  return {
+    "Content-Type": "application/json",
+    Authorization: `Bearer ${env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY ?? ""}`,
+    ...extra,
+  };
+}
+
+/**
+ * True for AI Gateway statuses that must never be retried: 401 (auth),
+ * 402 (insufficient balance) and 413 (payload too large).
+ */
+function isNonRetriableAiGatewayStatus(status: number): boolean {
+  return status === 401 || status === 402 || status === 413;
+}
 
 /** Determines whether external web search is needed based on the prompt
  *  and session type. Uses a deterministic keyword heuristic.
@@ -1817,6 +1864,25 @@ function extractSources(data: Record<string, unknown>): Source[] {
   return sources;
 }
 
+/**
+ * Recover source URLs from free text (full https:// URLs the model was asked
+ * to write inline) — used when the Gateway response carries no structured
+ * url_citation annotations.
+ */
+function extractSourcesFromText(text: string): Source[] {
+  const sources: Source[] = [];
+  const seen = new Set<string>();
+  const urlPattern = /https?:\/\/[^\s)\]>"']+/g;
+  for (const match of text.match(urlPattern) ?? []) {
+    const normalizedUrl = match.trim().replace(/[.,;:]$/, "").replace(/\/$/, "");
+    if (isValidHttpUrl(normalizedUrl) && !seen.has(normalizedUrl)) {
+      seen.add(normalizedUrl);
+      sources.push({ title: extractTitleFromUrl(normalizedUrl), url: normalizedUrl });
+    }
+  }
+  return sources;
+}
+
 /** Validate a URL string is a proper HTTP/HTTPS URL. */
 function isValidHttpUrl(url: string): boolean {
   try {
@@ -1860,21 +1926,24 @@ function extractSearchSummary(data: Record<string, unknown>): string {
  */
 async function performWebSearch(
   query: string,
-  apiKey: string,
+  env: Env,
   sessionType: SessionType,
 ): Promise<ExternalResearchResult> {
   const contextSize = searchContextSize(sessionType);
 
   try {
-    const response = await fetch("https://api.openai.com/v1/responses", {
+    // Through the AI Gateway proxy the Responses API drops structured
+    // url_citation annotations, so the model is asked to write full https://
+    // URLs inline; sources are recovered from the text when annotations are
+    // missing (see extractSourcesFromText below).
+    const searchInput = `${query}\n\nAfter your summary, add a final "SOURCES:" section listing the full https:// URL of every page you actually used.`;
+
+    const response = await fetch(aiGatewayUrl(env, "/v1/responses"), {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-      },
+      headers: aiGatewayHeaders(env),
       body: JSON.stringify({
         model: SEARCH_MODEL,
-        input: query,
+        input: searchInput,
         tools: [
           {
             type: "web_search" as const,
@@ -1916,8 +1985,13 @@ async function performWebSearch(
       });
     }
 
-    const sources = extractSources(data);
     const summary = extractSearchSummary(data);
+    let sources = extractSources(data);
+    // The Gateway drops url_citation annotations — recover source URLs from
+    // the summary text the model was asked to write.
+    if (sources.length === 0 && summary) {
+      sources = extractSourcesFromText(summary);
+    }
 
     console.log("[analyst] web search completed", {
       sourceCount: sources.length,
@@ -5514,10 +5588,10 @@ async function resolveAnalystAccess(
 
 async function handleAnalystChat(request: Request, env: Env): Promise<Response> {
   // ── Check required env vars ──────────────────────────────────────────────
-  if (!env.OPENAI_API_KEY) {
-    console.warn("[analyst] missing OPENAI_API_KEY");
+  if (!env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY) {
+    console.warn("[analyst] missing EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY (AI Gateway key)");
     return jsonResponse(
-      { ok: false, errorCode: "missing_api_key", error: "OpenAI API key is not configured." },
+      { ok: false, errorCode: "missing_api_key", error: "AI service is not configured." },
       503,
     );
   }
@@ -5820,7 +5894,7 @@ async function handleAnalystChat(request: Request, env: Env): Promise<Response> 
     console.log("[analyst] external search triggered", { sessionType });
 
     const searchQuery = buildSearchQuery(prompt, eagohMeta?.domain);
-    externalResearchResult = await performWebSearch(searchQuery, env.OPENAI_API_KEY, sessionType);
+    externalResearchResult = await performWebSearch(searchQuery, env, sessionType);
 
     console.log("[analyst] external search result", {
       used: externalResearchResult.used,
@@ -5885,14 +5959,11 @@ async function handleAnalystChat(request: Request, env: Env): Promise<Response> 
 
       let openaiRes: Response;
       try {
-        openaiRes = await fetch("https://api.openai.com/v1/chat/completions", {
+        openaiRes = await fetch(aiGatewayUrl(env, "/v1/chat/completions"), {
           method: "POST",
-          headers: {
-            Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-            "Content-Type": "application/json",
-          },
+          headers: aiGatewayHeaders(env),
           body: JSON.stringify({
-            model: "gpt-4o-mini",
+            model: CHAT_MODEL,
             messages,
             temperature: sessionType === "quick-check" ? 0.55 : 0.72,
             max_tokens: maxTokens,
@@ -5905,12 +5976,25 @@ async function handleAnalystChat(request: Request, env: Env): Promise<Response> 
 
       if (!openaiRes.ok) {
         const status = openaiRes.status;
-        console.warn("[analyst] OpenAI non-ok", { status, attempt });
+        console.warn("[analyst] AI Gateway non-ok", { status, attempt });
+
+        if (isNonRetriableAiGatewayStatus(status)) {
+          // 401 (auth), 402 (insufficient balance), 413 (payload too large)
+          // must never be retried.
+          return jsonResponse(
+            { ok: false, errorCode: "openai_error", error: "AI request failed." },
+            502,
+          );
+        }
 
         if (status === 429) {
-          lastError = { status, errorCode: "openai_rate_limit", error: "OpenAI rate limit exceeded." };
+          lastError = { status, errorCode: "openai_rate_limit", error: "AI service rate limit exceeded." };
           if (attempt < MAX_RETRIES) {
-            const delay = Math.pow(2, attempt) * 1000;
+            // Respect Retry-After when the Gateway provides one.
+            const retryAfter = Number(openaiRes.headers.get("retry-after"));
+            const delay = Number.isFinite(retryAfter) && retryAfter > 0
+              ? retryAfter * 1000
+              : Math.pow(2, attempt) * 1000;
             await new Promise((r) => setTimeout(r, delay));
             continue;
           }
@@ -7154,7 +7238,7 @@ async function handleArenaAnalyze(request: Request, env: Env): Promise<Response>
     return jsonResponse({ ok: false, error: "Method not allowed." }, 405);
   }
 
-  if (!env.OPENAI_API_KEY) {
+  if (!env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY) {
     return jsonResponse({ ok: false, error: "Arena service is not configured." }, 503);
   }
   if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) {
@@ -7491,8 +7575,8 @@ async function handleArenaAnalyze(request: Request, env: Env): Promise<Response>
     const searchQueryA = buildSearchQuery(`${normA.name} ${normA.context ?? ""} ${normA.year ?? ""}`, eagoh.domain);
     const searchQueryB = buildSearchQuery(`${normB.name} ${normB.context ?? ""} ${normB.year ?? ""}`, eagoh.domain);
     const [resA, resB] = await Promise.all([
-      performWebSearch(searchQueryA, env.OPENAI_API_KEY, "standard"),
-      performWebSearch(searchQueryB, env.OPENAI_API_KEY, "standard"),
+      performWebSearch(searchQueryA, env, "standard"),
+      performWebSearch(searchQueryB, env, "standard"),
     ]);
     // Merge both research results fairly
     const mergedSummary = [resA.summary, resB.summary].filter(Boolean).join("\n\n--- Subject B research ---\n\n");
@@ -7557,14 +7641,11 @@ async function handleArenaAnalyze(request: Request, env: Env): Promise<Response>
   let parsedResult: ReturnType<typeof parseArenaResult> = null;
   let rawReply = "";
   try {
-    const openaiRes = await fetch("https://api.openai.com/v1/chat/completions", {
+    const openaiRes = await fetch(aiGatewayUrl(env, "/v1/chat/completions"), {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-        "Content-Type": "application/json",
-      },
+      headers: aiGatewayHeaders(env),
       body: JSON.stringify({
-        model: "gpt-4o-mini",
+        model: CHAT_MODEL,
         messages,
         temperature: 0.6,
         max_tokens: ARENA_MAX_TOKENS,
@@ -7572,7 +7653,7 @@ async function handleArenaAnalyze(request: Request, env: Env): Promise<Response>
     });
 
     if (!openaiRes.ok) {
-      console.warn("[arena:analyze] OpenAI non-ok", openaiRes.status);
+      console.warn("[arena:analyze] AI Gateway non-ok", openaiRes.status);
       await refund("openai_error");
       return jsonResponse({ ok: false, error: "Arena analysis failed. Your Neurons have been refunded." }, 502);
     }
@@ -8476,7 +8557,7 @@ async function handleCancelJoinRequest(request: Request, env: Env): Promise<Resp
  * atomically. If any step fails after image generation, the EAGOH is rolled
  * back and no Neurons are charged.
  *
- * The mobile client never sees the OPENAI_API_KEY. It sends the draft,
+ * The mobile client never sees the AI Gateway key. It sends the draft,
  * pre-built prompt, and JWT; the worker does the rest.
  */
 type ForgeMode = "initial" | "full_reforge" | "partial_reforge";
@@ -9460,7 +9541,7 @@ async function verifyScreenshotWithAi(
   eagohName: string,
   env: Env,
 ): Promise<AiVerificationResult | null> {
-  if (!env.OPENAI_API_KEY) return null;
+  if (!env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY) return null;
 
   const systemPrompt = [
     "You are an expert screenshot verifier for the EAGOH app.",
@@ -9494,14 +9575,11 @@ async function verifyScreenshotWithAi(
   ].join("\n");
 
   try {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    const response = await fetch(aiGatewayUrl(env, "/v1/chat/completions"), {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-      },
+      headers: aiGatewayHeaders(env),
       body: JSON.stringify({
-        model: "gpt-4o-mini",
+        model: CHAT_MODEL,
         temperature: 0,
         max_tokens: 300,
         response_format: { type: "json_object" },
@@ -10405,7 +10483,7 @@ async function reviewForgeImageForLogos(
   base64Image: string,
   env: Env,
 ): Promise<ForgeImageReviewResult | null> {
-  if (!env.OPENAI_API_KEY) return null;
+  if (!env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY) return null;
 
   const systemPrompt = [
     "You are an expert image reviewer for the EAGOH app.",
@@ -10432,14 +10510,11 @@ async function reviewForgeImageForLogos(
   ].join("\n");
 
   try {
-    const response = await fetch("https://api.openai.com/v1/chat/completions", {
+    const response = await fetch(aiGatewayUrl(env, "/v1/chat/completions"), {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-      },
+      headers: aiGatewayHeaders(env),
       body: JSON.stringify({
-        model: "gpt-4o-mini",
+        model: CHAT_MODEL,
         temperature: 0,
         max_tokens: 200,
         response_format: { type: "json_object" },
@@ -10576,32 +10651,39 @@ async function generateAndReviewForgeImage(
   return { ok: false, error: "We detected a real-world logo in the generated image and removed it. Please try a more generic description.", reviewResult: "rejected" };
 }
 
-/** Low-level OpenAI image generation call. Returns base64 string. */
+/**
+ * Low-level Forge image generation call via the Rork AI Gateway proxy
+ * (POST /v3/ai/image-model). Returns a raw base64 string (no data: prefix).
+ */
 async function callOpenAiImageGen(prompt: string, size: string, env: Env): Promise<string> {
-  const imageResponse = await fetch("https://api.openai.com/v1/images/generations", {
+  const imageResponse = await fetch(aiGatewayUrl(env, "/v3/ai/image-model"), {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${env.OPENAI_API_KEY}`,
-    },
+    headers: aiGatewayHeaders(env, {
+      "ai-gateway-protocol-version": "0.0.1",
+      "ai-image-model-specification-version": "4",
+      "ai-model-id": IMAGE_GEN_MODEL,
+    }),
     body: JSON.stringify({
-      model: "gpt-image-1",
+      model: IMAGE_GEN_MODEL,
       prompt,
       n: 1,
       size,
-      background: "transparent",
+      providerOptions: {
+        openai: { background: "transparent" },
+      },
     }),
   });
 
   if (!imageResponse.ok) {
     const errText = await imageResponse.text().catch(() => "");
-    console.warn("[forge] OpenAI image gen failed", { status: imageResponse.status, detail: errText.slice(0, 300) });
-    throw new Error(`OpenAI image generation failed: ${imageResponse.status}`);
+    console.warn("[forge] AI Gateway image gen failed", { status: imageResponse.status, detail: errText.slice(0, 300) });
+    throw new Error(`AI Gateway image generation failed: ${imageResponse.status}`);
   }
 
-  const imageData = (await imageResponse.json()) as { data?: Array<{ b64_json?: string }> };
-  const b64 = imageData.data?.[0]?.b64_json ?? "";
-  if (!b64) throw new Error("No image data in OpenAI response");
+  // The image-model answer carries raw base64 strings (no data: prefix).
+  const imageData = (await imageResponse.json()) as { images?: string[] };
+  const b64 = imageData.images?.[0] ?? "";
+  if (!b64) throw new Error("No image data in AI Gateway response");
   return b64;
 }
 
@@ -10682,7 +10764,7 @@ async function handleForgeGenerate(request: Request, env: Env): Promise<Response
     return jsonResponse({ ok: false, error: "Server configuration error." }, 503);
   }
 
-  if (!env.OPENAI_API_KEY) {
+  if (!env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY) {
     return jsonResponse({ ok: false, error: "Image generation is not configured." }, 503);
   }
 
@@ -11129,7 +11211,7 @@ async function handleForgeAuditImages(request: Request, env: Env): Promise<Respo
   if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_ROLE_KEY) {
     return jsonResponse({ ok: false, error: "Backend not configured." }, 503);
   }
-  if (!env.OPENAI_API_KEY) {
+  if (!env.EXPO_PUBLIC_RORK_TOOLKIT_SECRET_KEY) {
     return jsonResponse({ ok: false, error: "Image review is not configured." }, 503);
   }
 

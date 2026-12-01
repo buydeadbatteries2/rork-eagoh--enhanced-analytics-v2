@@ -737,7 +737,7 @@ export const ARENA_NEURON_COST = 50;
 
 const ARENA_FUNCTIONS_BASE_URL =
   process.env.EXPO_PUBLIC_RORK_FUNCTIONS_URL ||
-  "https://eagoh-mobile-app-backend.rork.app";
+  "https://eagoh-enhanced-analytics-v2-backend.rork.app";
 
 /** User-facing auth error when the session is invalid or expired. */
 export const ARENA_AUTH_EXPIRED_MESSAGE = "Please sign out and sign back in.";

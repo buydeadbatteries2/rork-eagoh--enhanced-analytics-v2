@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@rork-ai/toolkit-sdk": "0.4.5"
+  }
+}
